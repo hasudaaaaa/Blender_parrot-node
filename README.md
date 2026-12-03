@@ -34,7 +34,9 @@ Blender のシェーダーエディタに「Parrot」ノードを追加するア
 - parrot の絵はノードの上に重ねて描いているので、ほかのノードを Parrot ノードの上に重ねても、parrot は手前に見えます
 - アドオンを無効にした環境で .blend を開くと、Parrot ノードは「未定義」ノードになりますが、マテリアルの結果は変わりません（確認済み）
 
-## ライセンス表記
+## ライセンス
+
+Apache License 2.0（[LICENSE](LICENSE)）
 
 parrot のベクターと動きは [saka-naname/pgomocha-psparrot](https://github.com/saka-naname/pgomocha-psparrot)（Apache-2.0）の
 `src/components/Parrot.jsx` を元にしています。変更点は `parrot_node/shape.py` と `docs/parrot_shape_reference.js` の冒頭に書いてあります。
