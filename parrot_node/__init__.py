@@ -19,6 +19,7 @@ bl_info = {
 
 import colorsys
 import math
+import threading
 import traceback
 
 import blf
@@ -296,7 +297,7 @@ def _make_downsample_shader():
 
 
 # ノードごとに、拡大描画した parrot の画像をとっておく（色や大きさが変わったときだけ描き直す）
-_offscreen_cache = {}   # node.as_pointer() -> (key, GPUOffScreen)
+_offscreen_cache = {}   # (node.as_pointer(), 大きさ px) -> (key, GPUOffScreen)
 
 
 def _free_offscreens():
@@ -339,20 +340,6 @@ def _fill_raw(shader, verts, color):
     batch.draw(shader)
 
 
-def _parrot_texture(node, g, key, body_color, size_px, ss):
-    ptr = node.as_pointer()
-    hit = _offscreen_cache.get(ptr)
-    if hit is not None and hit[0] == key:
-        return hit[1]
-    if hit is not None:
-        hit[1].free()
-    elif len(_offscreen_cache) > 64:
-        _free_offscreens()
-    off = _render_parrot(g, body_color, size_px, ss)
-    _offscreen_cache[ptr] = (key, off)
-    return off
-
-
 def preview_rect_view(node, scale):
     """プレビュー領域のビュー座標 (x0, y0, x1, y1)。y は上向き。"""
     loc = node.location_absolute
@@ -366,15 +353,131 @@ def preview_rect_view(node, scale):
     return x0, y0, x1, y1
 
 
-def draw_one(context, region, node, scale):
+def _preview_layout(region, node, scale):
+    """プレビュー領域の画面座標 (rx0, ry0, rx1, ry1) と倍率 px（画面 px / UI px）。画面外なら None。"""
     v2d = region.view2d
     vx0, vy0, vx1, vy1 = preview_rect_view(node, scale)
     rx0, ry0 = v2d.view_to_region(vx0, vy0, clip=False)
     rx1, ry1 = v2d.view_to_region(vx1, vy1, clip=False)
     if rx1 < 0 or ry1 < 0 or rx0 > region.width or ry0 > region.height:
-        return
+        return None
     zoom = (rx1 - rx0) / max(vx1 - vx0, 1e-6)   # 画面 px / ビュー単位
-    px = zoom * scale                            # 画面 px / UI px
+    return rx0, ry0, rx1, ry1, zoom * scale
+
+
+def _parrot_request(node, px):
+    """この大きさ・この色の parrot を描くのに必要な情報。小さすぎて描かないときは None。"""
+    size_px = int(round(PARROT_SIZE * px))
+    if size_px < 8:
+        return None
+    size_px = min(size_px, MAX_OFFSCREEN)
+    ss = max(1, min(SUPERSAMPLE, MAX_OFFSCREEN // size_px))
+    hue, amp, srgb, _known = parrot_state(node)
+    key = (round(hue, 1), round(amp, 3), tuple(round(c, 4) for c in srgb), size_px, ss)
+    return key, hue, amp, (*srgb, 1.0), size_px, ss
+
+
+def _cache_get(node, req):
+    hit = _offscreen_cache.get((node.as_pointer(), req[4]))
+    if hit is not None and hit[0] == req[0]:
+        return hit[1]
+    return None
+
+
+def _cache_render(node, req):
+    """parrot の画像を作ってとっておく。画面の描画中には呼ばないこと（描画先が戻らなくなる）。"""
+    key, hue, amp, body_color, size_px, ss = req
+    ck = (node.as_pointer(), size_px)
+    old = _offscreen_cache.pop(ck, None)
+    if old is not None:
+        old[1].free()
+    elif len(_offscreen_cache) > 64:
+        _free_offscreens()
+    _offscreen_cache[ck] = (key, _render_parrot(parrot_geometry(hue, amp), body_color, size_px, ss))
+
+
+def _visible_parrots():
+    """いま表示されているノードエディタの (region, node, scale) を列挙する。"""
+    wm = bpy.context.window_manager
+    if wm is None:
+        return
+    scale = _ui_scale(bpy.context)
+    for win in wm.windows:
+        for area in win.screen.areas:
+            if area.type != 'NODE_EDITOR':
+                continue
+            space = area.spaces.active
+            tree = getattr(space, "edit_tree", None)
+            if tree is None or tree.bl_idname != 'ShaderNodeTree':
+                continue
+            for region in area.regions:
+                if region.type != 'WINDOW':
+                    continue
+                for node in tree.nodes:
+                    if node.bl_idname == NODE_IDNAME and not node.hide and node.show_options:
+                        yield area, region, node, scale
+
+
+def prerender_visible():
+    """表示中の Parrot ノードのうち、画像が古いものを作り直す。作り直したエリアを返す。"""
+    if bpy.app.background or threading.current_thread() is not threading.main_thread():
+        return set()
+    areas = set()
+    for area, region, node, scale in list(_visible_parrots()):
+        lay = _preview_layout(region, node, scale)
+        if lay is None:
+            continue
+        req = _parrot_request(node, lay[4])
+        if req is not None and _cache_get(node, req) is None:
+            _cache_render(node, req)
+            areas.add(area)
+    return areas
+
+
+_timer_pending = False
+
+
+def _prerender_timer():
+    global _timer_pending, last_error
+    _timer_pending = False
+    try:
+        for area in prerender_visible():
+            area.tag_redraw()
+    except Exception:
+        last_error = traceback.format_exc()
+        bpy.app.driver_namespace["_parrot_node_last_error"] = last_error
+    return None
+
+
+def _request_prerender():
+    global _timer_pending
+    if not _timer_pending:
+        _timer_pending = True
+        bpy.app.timers.register(_prerender_timer, first_interval=0.0)
+
+
+def _draw_direct(fill, g, body_color, x0, y0, size):
+    """画像がまだないときの代わりの描き方（なめらかさは落ちるが、すぐ描ける）。"""
+    k = size / parrot_shape.VIEWBOX
+    oy = y0 + size
+
+    def tr(pts):
+        return [(x0 + x * k, oy - y * k) for x, y in pts]
+
+    fill.bind()
+    _fill(fill, tr(g['body']), g['body_tris'], body_color)
+    _fill_raw(fill, tr(g['ink_under']), INK)
+    for e, tris in g['eyes']:
+        _fill(fill, tr(e), tris, INK)
+    _fill(fill, tr(g['nose']), g['nose_tris'], NOSE_COLOR)
+    _fill_raw(fill, tr(g['ink_over']), INK)
+
+
+def draw_one(region, node, scale):
+    lay = _preview_layout(region, node, scale)
+    if lay is None:
+        return
+    rx0, ry0, rx1, ry1, px = lay
 
     sh = _shaders()
     fill = sh['fill']
@@ -384,33 +487,35 @@ def draw_one(context, region, node, scale):
     fill.bind()
     _fill(fill, bg, [(0, i, i + 1) for i in range(1, len(bg) - 1)], BG_COLOR)
 
-    hue, amp, srgb, known = parrot_state(node)
-
-    # parrot は SUPERSAMPLE 倍の解像度で画像に描き、平均を取りながら等倍で貼る（輪郭をなめらかにするため）
-    size_px = int(round(PARROT_SIZE * px))
-    if size_px >= 8:
-        ss = max(1, min(SUPERSAMPLE, MAX_OFFSCREEN // size_px))
-        size_px = min(size_px, MAX_OFFSCREEN)
-        g = parrot_geometry(hue, amp)
-        body_color = (*srgb, 1.0)
-        key = (round(hue, 1), round(amp, 3), tuple(round(c, 4) for c in srgb), size_px, ss)
-        off = _parrot_texture(node, g, key, body_color, size_px, ss)
+    hue, _amp, _srgb, known = parrot_state(node)
+    req = _parrot_request(node, px)
+    if req is not None:
+        size_px = req[4]
         # 画面のピクセルにぴったり合わせる（ずれると平均の取り方がくずれる）
         x0 = round((rx0 + rx1) / 2 - size_px / 2)
         y0 = round((ry0 + ry1) / 2 - size_px / 2)
-        x1, y1 = x0 + size_px, y0 + size_px
-        down = sh['down']
-        batch = batch_for_shader(down, 'TRI_FAN', {
-            "pos": [(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
-            "texCoord": [(0, 0), (1, 0), (1, 1), (0, 1)],
-        })
-        down.bind()
-        down.uniform_sampler("image", off.texture_color)
-        down.uniform_int("ss", ss)
-        down.uniform_int("outSize", size_px)
-        gpu.state.blend_set('ALPHA_PREMULT')
-        batch.draw(down)
-        gpu.state.blend_set('ALPHA')
+        off = _cache_get(node, req)
+        if off is None:
+            # ここ（描画中）で画像を作ると Blender の描画先が戻らずチラつくので、
+            # このフレームは直接描いて、画像は描画のあとで作る
+            _draw_direct(fill, parrot_geometry(req[1], req[2]), req[3], x0, y0, size_px)
+            draw_stats["direct"] += 1
+            _request_prerender()
+        else:
+            # SUPERSAMPLE 倍で描いておいた画像を、平均を取りながら等倍で貼る
+            x1, y1 = x0 + size_px, y0 + size_px
+            down = sh['down']
+            batch = batch_for_shader(down, 'TRI_FAN', {
+                "pos": [(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+                "texCoord": [(0, 0), (1, 0), (1, 1), (0, 1)],
+            })
+            down.bind()
+            down.uniform_sampler("image", off.texture_color)
+            down.uniform_int("ss", req[5])
+            down.uniform_int("outSize", size_px)
+            gpu.state.blend_set('ALPHA_PREMULT')
+            batch.draw(down)
+            gpu.state.blend_set('ALPHA')
 
     # 右下の読み値
     font_px = 11 * px
@@ -421,6 +526,9 @@ def draw_one(context, region, node, scale):
         tw, _th = blf.dimensions(0, text)
         blf.position(0, rx1 - 8 * px - tw, ry0 + 6 * px, 0)
         blf.draw(0, text)
+
+
+draw_stats = {"direct": 0}   # 代わりの描き方を使った回数（確認用）
 
 
 def draw_parrots():
@@ -444,7 +552,7 @@ def draw_parrots():
         scale = _ui_scale(context)
         gpu.state.blend_set('ALPHA')
         for node in nodes:
-            draw_one(context, region, node, scale)
+            draw_one(region, node, scale)
         gpu.state.blend_set('NONE')
     except Exception:
         last_error = traceback.format_exc()
@@ -483,6 +591,11 @@ def _check_and_redraw():
     if sig == _last_signature:
         return
     _last_signature = sig
+    # 画面を描く前に新しい色の parrot の画像を作っておく（描画中に作るとチラつくため）
+    try:
+        prerender_visible()
+    except Exception:
+        pass
     wm = bpy.context.window_manager
     if wm is None:
         return
@@ -547,6 +660,8 @@ def register():
 
 def unregister():
     _remove_app_handlers()
+    if bpy.app.timers.is_registered(_prerender_timer):
+        bpy.app.timers.unregister(_prerender_timer)
     _remove_draw_handler()
     _free_offscreens()
     bpy.types.NODE_MT_category_shader_utilities.remove(menu_func)

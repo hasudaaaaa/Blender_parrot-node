@@ -58,6 +58,8 @@ Blender のシェーダーエディタに「Parrot」ノードを追加するア
 - ノードの位置・大きさ（`location_absolute` × UI スケール、`dimensions`）はビュー座標で、UI スケール 1.0 / 1.5 とズームを変えて位置が合うことを確認済み。
 - 開発中は Blender 5.2 の `scripts/addons/parrot_node` にこのリポジトリの `parrot_node` へのジャンクションを張っている。コード変更後は、アドオンの無効化→`sys.modules` から削除→有効化で再読み込みする。
 - parrot は 4 倍の解像度で画像（GPUOffScreen）に描き、自作シェーダーで 4×4 ピクセルの平均を取って等倍で貼る（輪郭と目のギザギザ対策）。太線は Blender の太線シェーダーを使わず、線分の長方形＋頂点の円を三角形で作っている。画像はノードごとにとっておき、色か大きさが変わったときだけ描き直す。
+- **画面の描画中（draw handler の中）で GPUOffScreen / GPUFrameBuffer を bind しないこと。** 抜けたあと Blender の描画先が戻らず、そのフレームの parrot が消える（チラつきの原因、検証済み）。画像は `depsgraph_update_post` / `frame_change_post`（色が変わった直後、再描画の前）で `prerender_visible()` が作る。描画中に画像がないとき（ズーム直後など）は、そのフレームだけ直接描いて、タイマーで画像を作る。
+- 計測（Blender 5.2.2、この PC）: 色 1 回の変更あたり、画像の準備 約 5.8 ms（うち形状の計算 約 3.5 ms）＋ノードエディタの再描画 約 1.3 ms。60fps の 1 フレーム（16.7 ms）に収まる。
 - プレビュー位置の調整値は `HEADER_HEIGHT` / `PREVIEW_TOP_GAP` / `PREVIEW_SIDE_PAD`（UI スケール 1 の px）。
 
 ## 未確定
