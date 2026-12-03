@@ -26,6 +26,7 @@ import bpy
 import gpu
 from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
+from mathutils import Matrix
 from mathutils.geometry import tessellate_polygon
 
 from . import shape as parrot_shape
@@ -161,9 +162,37 @@ def _triangulate(pts):
     return tessellate_polygon([[(x, y, 0.0) for x, y in pts]])
 
 
-def _ellipse(cx, cy, rx, ry, n=24):
+def _ellipse(cx, cy, rx, ry, n=48):
     return [(cx + rx * math.cos(2 * math.pi * i / n), cy + ry * math.sin(2 * math.pi * i / n))
             for i in range(n)]
+
+
+def _stroke_tris(pts, width, closed, disc_n=16):
+    """太線を三角形の並びにする（線分ごとの長方形＋各頂点の円＝角と端が丸い線）。
+
+    戻り値: 頂点 (x, y) のリスト。3 つずつで 1 枚の三角形。
+    """
+    r = width / 2.0
+    out = []
+    segs = list(zip(pts, pts[1:]))
+    if closed:
+        segs.append((pts[-1], pts[0]))
+    for (ax, ay), (bx, by) in segs:
+        dx, dy = bx - ax, by - ay
+        ln = math.hypot(dx, dy)
+        if ln < 1e-9:
+            continue
+        nx, ny = -dy / ln * r, dx / ln * r
+        p1, p2 = (ax + nx, ay + ny), (ax - nx, ay - ny)
+        p3, p4 = (bx - nx, by - ny), (bx + nx, by + ny)
+        out += [p1, p2, p3, p1, p3, p4]
+    ring = [(r * math.cos(2 * math.pi * i / disc_n), r * math.sin(2 * math.pi * i / disc_n))
+            for i in range(disc_n)]
+    for cx, cy in pts:
+        for i in range(disc_n):
+            (ux, uy), (vx, vy) = ring[i], ring[(i + 1) % disc_n]
+            out += [(cx, cy), (cx + ux, cy + uy), (cx + vx, cy + vy)]
+    return out
 
 
 def parrot_geometry(hue, amp):
@@ -179,8 +208,10 @@ def parrot_geometry(hue, amp):
     g = {
         'body': body, 'body_tris': _triangulate(body),
         'nose': nose, 'nose_tris': _triangulate(nose),
-        'line': line,
         'eyes': [(e, _triangulate(e)) for e in eyes],
+        # 黒い輪郭（線幅は viewBox 480 での値）。体と口の線は下に、鼻の輪郭は鼻の塗りの上に描く
+        'ink_under': _stroke_tris(body, 14, closed=True) + _stroke_tris(line, 12, closed=False),
+        'ink_over': _stroke_tris(nose, 12, closed=True),
     }
     if len(_geom_cache) > 512:
         _geom_cache.clear()
@@ -211,40 +242,8 @@ def _fill(shader, pts, tris, color):
     batch.draw(shader)
 
 
-def _stroke(line_shader, pts, width, color, viewport, closed):
-    if closed:
-        pts = list(pts) + [pts[0], pts[1]]
-    batch = batch_for_shader(line_shader, 'LINE_STRIP', {"pos": [(x, y, 0.0) for x, y in pts]})
-    line_shader.uniform_float("viewportSize", viewport)
-    line_shader.uniform_float("lineWidth", width)
-    line_shader.uniform_float("color", color)
-    batch.draw(line_shader)
-    # 鋭い角と線の端を丸い点で埋める（stroke-linejoin / linecap: round の代わり）
-    dots = _round_spots(pts, closed)
-    if dots and width >= 2:
-        ps = _shaders()['point']
-        dot = batch_for_shader(ps, 'POINTS', {"pos": dots})
-        ps.uniform_float("color", color)
-        gpu.state.point_size_set(width)
-        dot.draw(ps)
-
-
-def _round_spots(pts, closed, min_turn_deg=35.0):
-    spots = [] if closed else [pts[0], pts[-1]]
-    n = len(pts)
-    cos_lim = math.cos(math.radians(min_turn_deg))
-    rng = range(n) if closed else range(1, n - 1)
-    for i in rng:
-        a, b, c = pts[i - 1], pts[i], pts[(i + 1) % n]
-        ux, uy = b[0] - a[0], b[1] - a[1]
-        vx, vy = c[0] - b[0], c[1] - b[1]
-        lu, lv = math.hypot(ux, uy), math.hypot(vx, vy)
-        if lu < 1e-6 or lv < 1e-6:
-            continue
-        if (ux * vx + uy * vy) / (lu * lv) < cos_lim:
-            spots.append(b)
-    return spots
-
+SUPERSAMPLE = 4                      # parrot を何倍の解像度で描いてから縮小するか（輪郭のギザギザ対策）
+MAX_OFFSCREEN = 2048                 # 拡大描画用の画像の一辺の上限（px）
 
 _shader_cache = {}
 
@@ -252,9 +251,106 @@ _shader_cache = {}
 def _shaders():
     if not _shader_cache:
         _shader_cache['fill'] = gpu.shader.from_builtin('UNIFORM_COLOR')
-        _shader_cache['line'] = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
-        _shader_cache['point'] = gpu.shader.from_builtin('POINT_UNIFORM_COLOR')
+        _shader_cache['down'] = _make_downsample_shader()
     return _shader_cache
+
+
+def _make_downsample_shader():
+    """拡大描画した画像を、ss×ss ピクセルの平均を取りながら等倍で貼るシェーダー。"""
+    iface = gpu.types.GPUStageInterfaceInfo("parrot_down_iface")
+    iface.smooth('VEC2', "uv")
+    info = gpu.types.GPUShaderCreateInfo()
+    info.push_constant('MAT4', "ModelViewProjectionMatrix")
+    info.push_constant('INT', "ss")
+    info.push_constant('INT', "outSize")
+    # Blender が描画先に合わせて自動で設定する値（sRGB の値をそのまま書くと色が薄くなる描画先では true）
+    info.push_constant('BOOL', "srgbTarget")
+    info.sampler(0, 'FLOAT_2D', "image")
+    info.vertex_in(0, 'VEC2', "pos")
+    info.vertex_in(1, 'VEC2', "texCoord")
+    info.vertex_out(iface)
+    info.fragment_out(0, 'VEC4', "FragColor")
+    info.vertex_source(
+        "void main() {"
+        "  uv = texCoord;"
+        "  gl_Position = ModelViewProjectionMatrix * vec4(pos, 0.0, 1.0);"
+        "}")
+    info.fragment_source(
+        "void main() {"
+        "  ivec2 dst = clamp(ivec2(floor(uv * float(outSize))), ivec2(0), ivec2(outSize - 1));"
+        "  vec4 acc = vec4(0.0);"
+        "  for (int j = 0; j < ss; j++) {"
+        "    for (int i = 0; i < ss; i++) {"
+        "      acc += texelFetch(image, dst * ss + ivec2(i, j), 0);"
+        "    }"
+        "  }"
+        "  vec4 c = acc / float(ss * ss);"
+        "  if (srgbTarget && c.a > 0.0) {"
+        "    vec3 v = c.rgb / c.a;"
+        "    v = mix(v / 12.92, pow((v + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), v));"
+        "    c.rgb = v * c.a;"
+        "  }"
+        "  FragColor = c;"
+        "}")
+    return gpu.shader.create_from_info(info)
+
+
+# ノードごとに、拡大描画した parrot の画像をとっておく（色や大きさが変わったときだけ描き直す）
+_offscreen_cache = {}   # node.as_pointer() -> (key, GPUOffScreen)
+
+
+def _free_offscreens():
+    for _key, off in _offscreen_cache.values():
+        try:
+            off.free()
+        except Exception:
+            pass
+    _offscreen_cache.clear()
+
+
+def _render_parrot(g, body_color, size_px, ss):
+    """parrot を (size_px * ss) 四方の画像に描く。背景は透明（色はアルファ乗算済みになる）。"""
+    n = size_px * ss
+    off = gpu.types.GPUOffScreen(n, n, format='RGBA8')
+    fill = _shaders()['fill']
+    s = 2.0 / parrot_shape.VIEWBOX
+    # viewBox (0..480, y 下向き) → 画像全体
+    proj = Matrix(((s, 0, 0, -1), (0, -s, 0, 1), (0, 0, 1, 0), (0, 0, 0, 1)))
+    with off.bind():
+        fb = gpu.state.active_framebuffer_get()
+        fb.clear(color=(0.0, 0.0, 0.0, 0.0))
+        with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
+            gpu.matrix.load_matrix(Matrix.Identity(4))
+            gpu.matrix.load_projection_matrix(proj)
+            gpu.state.blend_set('NONE')
+            fill.bind()
+            _fill(fill, g['body'], g['body_tris'], body_color)
+            _fill_raw(fill, g['ink_under'], INK)
+            for e, tris in g['eyes']:
+                _fill(fill, e, tris, INK)
+            _fill(fill, g['nose'], g['nose_tris'], NOSE_COLOR)
+            _fill_raw(fill, g['ink_over'], INK)
+    return off
+
+
+def _fill_raw(shader, verts, color):
+    batch = batch_for_shader(shader, 'TRIS', {"pos": verts})
+    shader.uniform_float("color", color)
+    batch.draw(shader)
+
+
+def _parrot_texture(node, g, key, body_color, size_px, ss):
+    ptr = node.as_pointer()
+    hit = _offscreen_cache.get(ptr)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    if hit is not None:
+        hit[1].free()
+    elif len(_offscreen_cache) > 64:
+        _free_offscreens()
+    off = _render_parrot(g, body_color, size_px, ss)
+    _offscreen_cache[ptr] = (key, off)
+    return off
 
 
 def preview_rect_view(node, scale):
@@ -282,8 +378,6 @@ def draw_one(context, region, node, scale):
 
     sh = _shaders()
     fill = sh['fill']
-    line = sh['line']
-    viewport = (region.width, region.height)
 
     # 背景
     bg = _rounded_rect(rx0, ry0, rx1, ry1, 4 * px)
@@ -291,27 +385,32 @@ def draw_one(context, region, node, scale):
     _fill(fill, bg, [(0, i, i + 1) for i in range(1, len(bg) - 1)], BG_COLOR)
 
     hue, amp, srgb, known = parrot_state(node)
-    g = parrot_geometry(hue, amp)
 
-    size = PARROT_SIZE * px
-    cx, cy = (rx0 + rx1) / 2, (ry0 + ry1) / 2
-    k = size / parrot_shape.VIEWBOX
-    ox, oy = cx - size / 2, cy + size / 2
-
-    def tr(pts):
-        return [(ox + x * k, oy - y * k) for x, y in pts]
-
-    body = tr(g['body'])
-    nose = tr(g['nose'])
-    fill.bind()
-    _fill(fill, body, g['body_tris'], (*srgb, 1.0))
-    _stroke(line, body, 14 * k, INK, viewport, closed=True)
-    _stroke(line, tr(g['line']), 12 * k, INK, viewport, closed=False)
-    fill.bind()
-    for e, tris in g['eyes']:
-        _fill(fill, tr(e), tris, INK)
-    _fill(fill, nose, g['nose_tris'], NOSE_COLOR)
-    _stroke(line, nose, 12 * k, INK, viewport, closed=True)
+    # parrot は SUPERSAMPLE 倍の解像度で画像に描き、平均を取りながら等倍で貼る（輪郭をなめらかにするため）
+    size_px = int(round(PARROT_SIZE * px))
+    if size_px >= 8:
+        ss = max(1, min(SUPERSAMPLE, MAX_OFFSCREEN // size_px))
+        size_px = min(size_px, MAX_OFFSCREEN)
+        g = parrot_geometry(hue, amp)
+        body_color = (*srgb, 1.0)
+        key = (round(hue, 1), round(amp, 3), tuple(round(c, 4) for c in srgb), size_px, ss)
+        off = _parrot_texture(node, g, key, body_color, size_px, ss)
+        # 画面のピクセルにぴったり合わせる（ずれると平均の取り方がくずれる）
+        x0 = round((rx0 + rx1) / 2 - size_px / 2)
+        y0 = round((ry0 + ry1) / 2 - size_px / 2)
+        x1, y1 = x0 + size_px, y0 + size_px
+        down = sh['down']
+        batch = batch_for_shader(down, 'TRI_FAN', {
+            "pos": [(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+            "texCoord": [(0, 0), (1, 0), (1, 1), (0, 1)],
+        })
+        down.bind()
+        down.uniform_sampler("image", off.texture_color)
+        down.uniform_int("ss", ss)
+        down.uniform_int("outSize", size_px)
+        gpu.state.blend_set('ALPHA_PREMULT')
+        batch.draw(down)
+        gpu.state.blend_set('ALPHA')
 
     # 右下の読み値
     font_px = 11 * px
@@ -347,7 +446,6 @@ def draw_parrots():
         for node in nodes:
             draw_one(context, region, node, scale)
         gpu.state.blend_set('NONE')
-        gpu.state.point_size_set(1.0)
     except Exception:
         last_error = traceback.format_exc()
         bpy.app.driver_namespace["_parrot_node_last_error"] = last_error
@@ -450,5 +548,6 @@ def register():
 def unregister():
     _remove_app_handlers()
     _remove_draw_handler()
+    _free_offscreens()
     bpy.types.NODE_MT_category_shader_utilities.remove(menu_func)
     bpy.utils.unregister_class(ShaderNodeParrot)
