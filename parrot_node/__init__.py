@@ -10,7 +10,7 @@
 bl_info = {
     "name": "Parrot Node",
     "author": "Blender Parrot Node contributors",
-    "version": (0, 2, 0),
+    "version": (0, 3, 0),
     "blender": (5, 2, 0),
     "location": "Shader Editor > Add > Utilities > Parrot",
     "description": "入力カラーに合わせて party parrot が踊る飾りノード",
@@ -36,8 +36,8 @@ from . import shape as parrot_shape
 NODE_IDNAME = "ShaderNodeParrot"
 TREE_NAME = ".Parrot Node"          # 中身が空のノードグループ（先頭の . で一覧から隠れる）
 NODE_WIDTH = 260
-PREVIEW_HEIGHT = 180                 # プレビュー領域の高さ（UI スケール 1 のときの px）
-PARROT_SIZE = 160                    # プレビュー内の parrot の大きさ（同上）
+PREVIEW_HEIGHT = 180                 # 標準の幅（NODE_WIDTH）のときのプレビュー領域の高さ（UI スケール 1 の px）
+PARROT_SIZE = 160                    # 同じく、プレビュー内の parrot の大きさ。幅を変えると比例して変わる
 DEFAULT_COLOR = (0.807, 0.175, 0.044, 1.0)   # #e8743b（シーンリニア）
 UNKNOWN_FILL = (0.45, 0.45, 0.45)    # 上流の色が読めないときの体の色
 
@@ -45,6 +45,17 @@ UNKNOWN_FILL = (0.45, 0.45, 0.45)    # 上流の色が読めないときの体�
 HEADER_HEIGHT = 20                   # ノード上端からヘッダー下端まで
 PREVIEW_TOP_GAP = 6                  # ヘッダー下端からプレビュー上端まで
 PREVIEW_SIDE_PAD = 10                # ノード左右端からプレビューまで
+
+
+def preview_size_ui(node_width):
+    """ノードの幅（UI スケール 1 の px）から (プレビューの高さ, parrot の大きさ)。
+
+    標準の幅のとき PREVIEW_HEIGHT / PARROT_SIZE になり、parrot は幅に比例して大きくなる。
+    上下の余白（下端の文字の場所）は幅によらず同じ。
+    """
+    k = (node_width - 2 * PREVIEW_SIDE_PAD) / (NODE_WIDTH - 2 * PREVIEW_SIDE_PAD)
+    size = PARROT_SIZE * k
+    return size + (PREVIEW_HEIGHT - PARROT_SIZE), size
 
 BG_COLOR = (0x23 / 255, 0x23 / 255, 0x23 / 255, 1.0)
 NOSE_COLOR = (0x7b / 255, 0x8c / 255, 0x68 / 255, 1.0)
@@ -92,8 +103,9 @@ class ShaderNodeParrot(bpy.types.ShaderNodeCustomGroup):
     def draw_buttons(self, context, layout):
         # ノード内に自由に描けないので、空のラベルでプレビュー用のスペースだけ確保する。
         # 実際の絵は draw_handler（draw_parrots）で、この位置に重ねて描く。
+        # 高さはノードの幅に合わせて変わる（parrot の大きさも幅に比例する）
         col = layout.column()
-        col.scale_y = PREVIEW_HEIGHT / 20.0
+        col.scale_y = preview_size_ui(self.width)[0] / 20.0
         col.label(text="")
 
     def draw_buttons_ext(self, context, layout):
@@ -342,7 +354,7 @@ def preview_rect_view(node, scale):
     x0 = left + PREVIEW_SIDE_PAD * scale
     x1 = left + width - PREVIEW_SIDE_PAD * scale
     y1 = top - (HEADER_HEIGHT + PREVIEW_TOP_GAP) * scale
-    y0 = y1 - PREVIEW_HEIGHT * scale
+    y0 = y1 - preview_size_ui(node.width)[0] * scale
     return x0, y0, x1, y1
 
 
@@ -360,7 +372,7 @@ def _preview_layout(region, node, scale):
 
 def _parrot_request(node, px, state=None):
     """この大きさ・この色の parrot を描くのに必要な情報。小さすぎて描かないときは None。"""
-    size_px = int(round(PARROT_SIZE * px))
+    size_px = int(round(preview_size_ui(node.width)[1] * px))
     if size_px < 8:
         return None
     size_px = min(size_px, MAX_OFFSCREEN)
