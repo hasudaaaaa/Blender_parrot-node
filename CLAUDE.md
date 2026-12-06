@@ -50,10 +50,13 @@ Blender のシェーダーエディタに「Parrot」ノードを追加するア
 ## 決定事項（実装時）
 
 - 対象は Blender 5.2（5.2.2 LTS で動作確認）。
-- 実装は `parrot_node/`（`__init__.py` = ノード・描画・再描画、`shape.py` = 形状と SVG パスの点列化）。
+- 実装は `parrot_node/`（`__init__.py` = ノード・描画・再描画、`shape.py` = 形状と SVG パスの点列化、`evaluate.py` = 上流ノードの値の計算）。
 - Hue / Saturation は、入力色（シーンリニア）を sRGB に変換してから HSV で求める（カラーピッカーの表示と揃えるため）。モックは HSL で明度を 25〜70% に制限しているが、仕様どおり体の色は入力色そのもの。
 - 再描画は `depsgraph_update_post` / `frame_change_post` で Parrot ノードの入力色を比べ、変わったときだけノードエディタを `tag_redraw()` する。
-- 上流値を読めない入力（RGB ノード・リルート以外）は、ひとまず灰色・静止・`H ?` 表示にした（暫定。変えたければ `parrot_state()` / `UNKNOWN_FILL`）。
+- 上流ノードは `evaluate.py` で計算する。目標は「同じ線をプリンシプル BSDF のベースカラーにつないだときの色」と一致すること。式は Cycles（SVM）に合わせ、Cycles で実際にレンダーした色と比べて一致を確認済み（Mix の全合成モード、旧 MixRGB、HSV（色相/彩度/明度）、反転、ガンマ、明るさ/コントラスト、RGB カーブ、フロートカーブ、カラーランプ、カラー合成/分離、RGB to BW、Math、Map Range（フロート）、Clamp、XYZ 合成/分離、ノードグループ、リルート、ミュート、型の暗黙変換）。EEVEE との比較はしていない。
+  - ノードを足すときは `_Evaluator` に `_node_<node.type>` を書き、Cycles のレンダー結果と比べること。
+- 上流値を読めない入力（画像テクスチャ、テクスチャ座標・属性など、場所やレンダーで値が変わるノード）は、ひとまず灰色・静止・`H ?` 表示にした（暫定。変えたければ `parrot_state()` / `UNKNOWN_FILL`）。
+- プレビュー下端の表示: 左下に HEX（sRGB）、右下に H / S / V（カラーピッカーと同じ sRGB 基準。V は 1 を超えることがある）。幅が足りないときは HEX を省く。
 - ヘッダー色は空のノードグループの `color_tag = 'CONVERTER'`（青系）で付ける。
 - ノードの位置・大きさ（`location_absolute` × UI スケール、`dimensions`）はビュー座標で、UI スケール 1.0 / 1.5 とズームを変えて位置が合うことを確認済み。
 - 開発中は Blender 5.2 の `scripts/addons/parrot_node` にこのリポジトリの `parrot_node` へのジャンクションを張っている。コード変更後は、アドオンの無効化→`sys.modules` から削除→有効化で再読み込みする。

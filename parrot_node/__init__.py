@@ -10,7 +10,7 @@
 bl_info = {
     "name": "Parrot Node",
     "author": "Blender Parrot Node contributors",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (5, 2, 0),
     "location": "Shader Editor > Add > Utilities > Parrot",
     "description": "入力カラーに合わせて party parrot が踊る飾りノード",
@@ -30,6 +30,7 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix
 from mathutils.geometry import tessellate_polygon
 
+from . import evaluate as parrot_eval
 from . import shape as parrot_shape
 
 NODE_IDNAME = "ShaderNodeParrot"
@@ -106,44 +107,36 @@ class ShaderNodeParrot(bpy.types.ShaderNodeCustomGroup):
 # 入力色の取得
 
 def read_input_color(node):
-    """ノードに入っている色（シーンリニア RGBA）。読めないときは None。"""
+    """ノードに入っている色（シーンリニア RGBA）。読めないときは None。
+
+    上流のノード（RGB、Mix、Hue/Saturation/Value、Color Ramp、Math、ノードグループなど）は
+    evaluate.py で Blender と同じ式で計算する。画像テクスチャなど、場所やレンダーで値が
+    変わるノードが途中にあれば None。
+    """
     if not node.inputs:
         return None
-    sock = node.inputs[0]
-    links = [l for l in sock.links if not l.is_muted] if sock.is_linked else []
-    if not links:
-        return tuple(sock.default_value)
-    link = links[0]
-    for _ in range(64):  # リルートの連鎖をたどる
-        from_node = link.from_node
-        if from_node.mute:
-            return None
-        if from_node.type == 'RGB':
-            return tuple(from_node.outputs[0].default_value)
-        if from_node.type == 'REROUTE':
-            inp = from_node.inputs[0]
-            nxt = [l for l in inp.links if not l.is_muted] if inp.is_linked else []
-            if not nxt:
-                return None
-            link = nxt[0]
-            continue
-        return None  # 画像テクスチャなど、Python から値を評価できない入力
-    return None
+    return parrot_eval.input_color(node.inputs[0])
 
 
 def _lin_to_srgb(c):
-    c = min(max(c, 0.0), 1.0)
+    c = max(c, 0.0)
     return c * 12.92 if c <= 0.0031308 else 1.055 * (c ** (1 / 2.4)) - 0.055
 
 
 def parrot_state(node):
-    """(hue[deg], amp, fill_srgb, known)"""
+    """(hue[deg], amp, fill_srgb, known, readout)
+
+    readout は表示用の (H[deg], S, V, HEX)。V はカラーピッカーと同じく 1 を超えることがある。
+    """
     col = read_input_color(node)
     if col is None:
-        return 0.0, 0.0, UNKNOWN_FILL, False
-    srgb = tuple(_lin_to_srgb(c) for c in col[:3])
+        return 0.0, 0.0, UNKNOWN_FILL, False, None
+    disp = tuple(_lin_to_srgb(c) for c in col[:3])          # 1 を超える明るさもそのまま
+    srgb = tuple(min(c, 1.0) for c in disp)                 # 塗り用（0〜1）
     h, s, _v = colorsys.rgb_to_hsv(*srgb)
-    return h * 360.0, s, srgb, True
+    _h, _s, v = colorsys.rgb_to_hsv(*disp)
+    hexstr = "#%02X%02X%02X" % tuple(int(round(c * 255)) for c in srgb)
+    return h * 360.0, s, srgb, True, (h * 360.0, s, v, hexstr)
 
 
 # ---------------------------------------------------------------------------
@@ -365,14 +358,14 @@ def _preview_layout(region, node, scale):
     return rx0, ry0, rx1, ry1, zoom * scale
 
 
-def _parrot_request(node, px):
+def _parrot_request(node, px, state=None):
     """この大きさ・この色の parrot を描くのに必要な情報。小さすぎて描かないときは None。"""
     size_px = int(round(PARROT_SIZE * px))
     if size_px < 8:
         return None
     size_px = min(size_px, MAX_OFFSCREEN)
     ss = max(1, min(SUPERSAMPLE, MAX_OFFSCREEN // size_px))
-    hue, amp, srgb, _known = parrot_state(node)
+    hue, amp, srgb, _known, _ro = state if state is not None else parrot_state(node)
     key = (round(hue, 1), round(amp, 3), tuple(round(c, 4) for c in srgb), size_px, ss)
     return key, hue, amp, (*srgb, 1.0), size_px, ss
 
@@ -487,8 +480,9 @@ def draw_one(region, node, scale):
     fill.bind()
     _fill(fill, bg, [(0, i, i + 1) for i in range(1, len(bg) - 1)], BG_COLOR)
 
-    hue, _amp, _srgb, known = parrot_state(node)
-    req = _parrot_request(node, px)
+    state = parrot_state(node)
+    readout = state[4]
+    req = _parrot_request(node, px, state)
     if req is not None:
         size_px = req[4]
         # 画面のピクセルにぴったり合わせる（ずれると平均の取り方がくずれる）
@@ -517,15 +511,35 @@ def draw_one(region, node, scale):
             batch.draw(down)
             gpu.state.blend_set('ALPHA')
 
-    # 右下の読み値
+    _draw_readout(readout, rx0, ry0, rx1, px)
+
+
+def _readout_texts(readout):
+    """(左下の文字, 右下の文字)。読めないときは右下だけ "H ?"。"""
+    if readout is None:
+        return None, "H ?"
+    h, s, v, hexstr = readout
+    return hexstr, "H %d°  S %d%%  V %d%%" % (round(h) % 360, round(s * 100), round(v * 100))
+
+
+def _draw_readout(readout, rx0, ry0, rx1, px):
     font_px = 11 * px
-    if font_px >= 6:
-        text = ("H %d°" % round(hue)) if known else "H ?"
-        blf.size(0, font_px)
-        blf.color(0, *READOUT_COLOR)
-        tw, _th = blf.dimensions(0, text)
-        blf.position(0, rx1 - 8 * px - tw, ry0 + 6 * px, 0)
-        blf.draw(0, text)
+    if font_px < 6:
+        return
+    left, right = _readout_texts(readout)
+    blf.size(0, font_px)
+    blf.color(0, *READOUT_COLOR)
+    pad = 8 * px
+    y = ry0 + 6 * px
+    rw, _h = blf.dimensions(0, right)
+    blf.position(0, rx1 - pad - rw, y, 0)
+    blf.draw(0, right)
+    if left:
+        lw, _h = blf.dimensions(0, left)
+        # 幅が足りないとき（ノードを細くしたとき）は HEX を出さない
+        if rx0 + pad + lw + 8 * px <= rx1 - pad - rw:
+            blf.position(0, rx0 + pad, y, 0)
+            blf.draw(0, left)
 
 
 draw_stats = {"direct": 0}   # 代わりの描き方を使った回数（確認用）
