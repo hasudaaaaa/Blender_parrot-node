@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "parrot_node"
-version = "0.3.0"
+version = "0.3.1"
 name = "Parrot Node"
 tagline = "A party parrot node that dances to the input color"
 maintainer = "hasudaaaaa"
@@ -11,7 +11,7 @@ website = "https://github.com/hasudaaaaa/Blender_parrot-node"
 
 tags = ["Node", "Material"]
 
-blender_version_min = "5.2.0"
+blender_version_min = "4.2.0"
 
 license = ["SPDX:Apache-2.0"]
 copyright = [

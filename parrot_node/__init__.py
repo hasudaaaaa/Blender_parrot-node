@@ -10,8 +10,8 @@
 bl_info = {
     "name": "Parrot Node",
     "author": "Blender Parrot Node contributors",
-    "version": (0, 3, 0),
-    "blender": (5, 2, 0),
+    "version": (0, 3, 1),
+    "blender": (4, 2, 0),
     "location": "Shader Editor > Add > Utilities > Parrot",
     "description": "入力カラーに合わせて party parrot が踊る飾りノード",
     "category": "Node",
@@ -345,11 +345,26 @@ def _fill_raw(shader, verts, color):
     batch.draw(shader)
 
 
+def _location_absolute(node):
+    """フレームの中でも使える、ノードエディタ全体での位置。"""
+    loc = getattr(node, "location_absolute", None)   # 4.4 以降
+    if loc is not None:
+        return loc.x, loc.y
+    # 4.2 / 4.3: location はフレーム（親）からの相対位置なので、親をたどって足す
+    x, y = node.location.x, node.location.y
+    parent = node.parent
+    while parent is not None:
+        x += parent.location.x
+        y += parent.location.y
+        parent = parent.parent
+    return x, y
+
+
 def preview_rect_view(node, scale):
     """プレビュー領域のビュー座標 (x0, y0, x1, y1)。y は上向き。"""
-    loc = node.location_absolute
-    left = loc.x * scale
-    top = loc.y * scale
+    lx, ly = _location_absolute(node)
+    left = lx * scale
+    top = ly * scale
     width = node.dimensions.x
     x0 = left + PREVIEW_SIDE_PAD * scale
     x1 = left + width - PREVIEW_SIDE_PAD * scale
@@ -656,6 +671,15 @@ def menu_func(self, context):
     op.use_transform = True
 
 
+def _add_menu():
+    # 「追加」メニューの入れ先。5.0 以降は「ユーティリティ」、4.x にはないので「コンバーター」
+    for name in ("NODE_MT_category_shader_utilities", "NODE_MT_category_shader_converter"):
+        menu = getattr(bpy.types, name, None)
+        if menu is not None:
+            return menu
+    return None
+
+
 def _remove_draw_handler():
     handle = bpy.app.driver_namespace.pop(_NS_KEY, None)
     if handle is not None:
@@ -675,7 +699,9 @@ def _remove_app_handlers():
 
 def register():
     bpy.utils.register_class(ShaderNodeParrot)
-    bpy.types.NODE_MT_category_shader_utilities.append(menu_func)
+    menu = _add_menu()
+    if menu is not None:
+        menu.append(menu_func)
     _remove_draw_handler()
     bpy.app.driver_namespace[_NS_KEY] = bpy.types.SpaceNodeEditor.draw_handler_add(
         draw_parrots, (), 'WINDOW', 'POST_PIXEL')
@@ -690,5 +716,7 @@ def unregister():
         bpy.app.timers.unregister(_prerender_timer)
     _remove_draw_handler()
     _free_offscreens()
-    bpy.types.NODE_MT_category_shader_utilities.remove(menu_func)
+    menu = _add_menu()
+    if menu is not None:
+        menu.remove(menu_func)
     bpy.utils.unregister_class(ShaderNodeParrot)

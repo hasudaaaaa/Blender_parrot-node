@@ -1,6 +1,6 @@
 # Blender Parrot Node
 
-A decorative Blender shader node: a party parrot that dances to the input color (hue → dance phase, saturation → swing, body = the color itself). Blender 5.2+. Install the zip from [Releases](https://github.com/hasudaaaaa/Blender_parrot-node/releases) via *Preferences > Add-ons > Install from Disk*.
+A decorative Blender shader node: a party parrot that dances to the input color (hue → dance phase, saturation → swing, body = the color itself). Blender 4.2+. Install the zip from [Releases](https://github.com/hasudaaaaa/Blender_parrot-node/releases) via *Preferences > Add-ons > Install from Disk*.
 
 Blender のシェーダーエディタに「Parrot」ノードを追加するアドオンです。
 入力カラーに合わせて、ノードの中の party parrot が首を振り、体の色が変わります。
@@ -11,7 +11,10 @@ Blender のシェーダーエディタに「Parrot」ノードを追加するア
 - **体の色 = 入力色そのもの**
 - 動くのは色が変わったときだけです（時間経過で勝手に踊ることはありません）
 
-対象: Blender 5.2
+対象: Blender 4.2 以上（4.2 / 4.5 / 5.0 / 5.1 / 5.2 で動作確認）
+
+- Blender 4.2〜4.5 では「追加 > コンバーター > Parrot」にあります（5.0 以降は「ユーティリティ」）
+- Blender 5.0 以前では、ノードのヘッダーの色が青ではなく、ノードグループの色（赤紫）になります
 
 ## インストール
 
@@ -38,7 +41,7 @@ blender --command extension build --source-dir parrot_node --output-dir dist
 
 ## 使い方
 
-シェーダーエディタで「追加 > ユーティリティ > Parrot」を選びます。
+シェーダーエディタで「追加 > ユーティリティ > Parrot」を選びます（Blender 4.x では「追加 > コンバーター > Parrot」）。
 
 - 何もつながっていなければ、ノードの `Color` ソケットの色で踊ります
 - ほかのノードをつなぐと、そのノードの出す色で踊ります。プリンシプル BSDF のベースカラーにつないだときと同じ色になるように計算しています
