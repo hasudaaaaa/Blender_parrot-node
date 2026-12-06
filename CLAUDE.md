@@ -64,6 +64,9 @@ Blender のシェーダーエディタに「Parrot」ノードを追加するア
 - parrot は 4 倍の解像度で画像（GPUOffScreen）に描き、自作シェーダーで 4×4 ピクセルの平均を取って等倍で貼る（輪郭と目のギザギザ対策）。太線は Blender の太線シェーダーを使わず、線分の長方形＋頂点の円を三角形で作っている。画像はノードごとにとっておき、色か大きさが変わったときだけ描き直す。
 - **画面の描画中（draw handler の中）で GPUOffScreen / GPUFrameBuffer を bind しないこと。** 抜けたあと Blender の描画先が戻らず、そのフレームの parrot が消える（チラつきの原因、検証済み）。画像は `depsgraph_update_post` / `frame_change_post`（色が変わった直後、再描画の前）で `prerender_visible()` が作る。描画中に画像がないとき（ズーム直後など）は、そのフレームだけ直接描いて、タイマーで画像を作る。
 - 計測（Blender 5.2.2、この PC）: 色 1 回の変更あたり、画像の準備 約 5.8 ms（うち形状の計算 約 3.5 ms）＋ノードエディタの再描画 約 1.3 ms。60fps の 1 フレーム（16.7 ms）に収まる。
+- 配布は拡張機能（Extension）形式。`parrot_node/blender_manifest.toml`（id `parrot_node`、Apache-2.0）。`blender --command extension build --source-dir parrot_node --output-dir dist` で zip を作る（`dist/` が無いと失敗するので先に作る）。`parrot_node/LICENSE` はルートの LICENSE のコピー（zip に同梱するため）。バージョンは manifest と `bl_info` の両方を上げる。
+  - 拡張機能として入れるとモジュール名は `bl_ext.user_default.parrot_node` になる。コード内でモジュール名 `parrot_node` を決め打ちしないこと（import は相対で）。
+  - 別環境での動作確認は `BLENDER_USER_RESOURCES` を一時フォルダにして `extension install-file` → `-b --python` で確認した（普段の Blender の設定を汚さない）。
 - プレビュー位置の調整値は `HEADER_HEIGHT` / `PREVIEW_TOP_GAP` / `PREVIEW_SIDE_PAD`（UI スケール 1 の px）。
 
 ## 未確定

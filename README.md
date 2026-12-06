@@ -1,5 +1,7 @@
 # Blender Parrot Node
 
+A decorative Blender shader node: a party parrot that dances to the input color (hue → dance phase, saturation → swing, body = the color itself). Blender 5.2+. Install the zip from [Releases](https://github.com/hasudaaaaa/Blender_parrot-node/releases) via *Preferences > Add-ons > Install from Disk*.
+
 Blender のシェーダーエディタに「Parrot」ノードを追加するアドオンです。
 入力カラーに合わせて、ノードの中の party parrot が首を振り、体の色が変わります。
 シェーディングには影響しない飾りのノードです。
@@ -13,11 +15,26 @@ Blender のシェーダーエディタに「Parrot」ノードを追加するア
 
 ## インストール
 
-1. `parrot_node` フォルダを zip にまとめる（zip の中身が `parrot_node/__init__.py` になるようにする）
-2. Blender の「編集 > プリファレンス > アドオン」の右上メニューから「ディスクからインストール」を選び、その zip を指定する
-3. 「Parrot Node」を有効にする
+1. [Releases](https://github.com/hasudaaaaa/Blender_parrot-node/releases) から `parrot_node-x.y.z.zip` をダウンロードする（zip は展開しない）
+2. Blender の「編集 > プリファレンス > アドオン」右上の「∨」メニューから「ディスクからインストール」を選び、その zip を指定する
+   - zip を Blender のウィンドウにドラッグ＆ドロップしても入れられます
+3. 一覧に「Parrot Node」が出て有効になっていれば完了
+
+## 配布用 zip の作り方（開発者向け）
+
+アドオンは Blender の拡張機能（Extension）の形式です。設定は `parrot_node/blender_manifest.toml` にあります。
+バージョンを上げるときは、ここの `version` と `__init__.py` の `bl_info` の `version` を揃えます。
+
+```
+mkdir dist
+blender --command extension validate parrot_node
+blender --command extension build --source-dir parrot_node --output-dir dist
+```
+
+`dist/parrot_node-<version>.zip` ができます（`dist/` は git に入れません）。
 
 開発中は、`%APPDATA%\Blender Foundation\Blender\5.2\scripts\addons\parrot_node` に、このリポジトリの `parrot_node` フォルダへのジャンクションを張っています。
+配布用 zip を同じ Blender に入れて試すときは、先にこちらを無効にしてください（同じノードが 2 回登録されてぶつかります）。
 
 ## 使い方
 
